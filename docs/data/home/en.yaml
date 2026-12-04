@@ -1,0 +1,128 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: GaussDB · openGauss · SQL · Java
+  title_lines:
+    - Audit GaussDB code
+    - before it ships.
+  desc: >
+    CodeRoughcollie combines static anti-pattern rules, complexity scoring,
+    and optional live EXPLAIN ANALYZE into one coderc binary — plus 6 MCP
+    tools for AI assistants.
+  note: Static-only mode needs no database. Rust workspace, 13 crates.
+  actions:
+    - label: Get started
+      url: docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI reference
+      url: docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: One loop
+  title: Audit changed files in one command
+  code: |
+    cargo build -p cr-cli --release
+    coderc audit --baseline origin/main --no-db
+    coderc audit --files src/sql/query.sql --output-format sarif
+  lang: bash
+  note: Drop --no-db and configure a database in .roughcollie.toml for live EXPLAIN analysis.
+
+cards:
+  eyebrow: What it audits
+  title: Static plus dynamic, one report
+  columns: 3
+  link_label: Read the guide
+  items:
+    - name: SQL anti-patterns
+      icon: fa-solid fa-shield-halved
+      meta: 28 ogexplain rule IDs
+      desc: AST-precise matching against the ogexplain-analyzer diagnostic catalog, plus STATIC-* SQL rules.
+      url: docs/architecture/
+    - name: Complexity scoring
+      icon: fa-solid fa-gauge-high
+      meta: ogsql-complexity
+      desc: Scores share the ecosystem scale — compare_baseline flags regressions over a baseline score.
+      url: docs/mcp/
+    - name: Live EXPLAIN ANALYZE
+      icon: fa-solid fa-database
+      meta: optional · --no-db fallback
+      desc: Connect GaussDB for real costs and operators; without a database the audit degrades to static rules.
+      url: docs/getting-started/
+    - name: Java security rules
+      icon: fa-brands fa-java
+      meta: astgrep integration
+      desc: Java + SQL security rules run through the astgrep engine inside cr-audit-static.
+      url: docs/architecture/
+    - name: Semantic impact
+      icon: fa-solid fa-diagram-project
+      meta: codeweb · phase 3
+      desc: cr-audit-impact shells out to codeweb for call-chain impact analysis; --codeweb-analyze builds the graph.
+      url: docs/architecture/
+    - name: MCP tools
+      icon: fa-solid fa-robot
+      meta: 6 tools · library crate
+      desc: audit_sql, explain_sql, list_rules, audit_files, compare_baseline, suggest_fix over stdio.
+      url: docs/mcp/
+
+metrics:
+  eyebrow: Count it yourself
+  title: Surfaces in the current release
+  desc: Every number is checkable against the repository of CodeRoughcollie v0.2.9.
+  columns: 4
+  items:
+    - value: "2"
+      label: CLI subcommands
+      desc: audit and doctor (alias db-check)
+      icon: fa-solid fa-terminal
+    - value: "6"
+      label: MCP tools
+      desc: in cr-mcp-server (library, no coderc mcp yet)
+      icon: fa-solid fa-robot
+    - value: "13"
+      label: workspace crates
+      desc: cr-* first-party crates
+      icon: fa-brands fa-rust
+    - value: "4"
+      label: report formats
+      desc: markdown, json, sarif, csv
+      icon: fa-solid fa-file-export
+
+faq:
+  eyebrow: Questions
+  title: Before you start
+  items:
+    - question: Do I need a GaussDB database to audit?
+      answer: >
+        No. Static rules always run; pass --no-db or omit database config
+        to skip live EXPLAIN analysis entirely.
+      open: true
+    - question: Where does the MCP server run?
+      answer: >
+        cr-mcp-server is a library crate exposing run_stdio() — there is no
+        `coderc mcp` subcommand yet. A consuming binary or your own harness
+        hosts it.
+    - question: Can I audit a whole project, not just files?
+      answer: >
+        Yes — configure [projects.*] in .roughcollie.toml and run
+        `coderc audit --project <name>`; --full scans everything, otherwise
+        only the baseline diff is audited.
+    - question: How do fix suggestions work?
+      answer: >
+        suggest_fix (MCP) and the report pipeline use metamorphosis rewrite
+        rules keyed by rule ID.
+
+cta:
+  title: Start from the getting-started guide.
+  desc: Build coderc, configure .roughcollie.toml, and audit your first diff.
+  label: Read the docs
+  url: docs/
+  style: primary
