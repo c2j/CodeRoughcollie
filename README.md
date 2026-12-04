@@ -2,6 +2,8 @@
 
 GaussDB/openGauss 代码审核工具 — 静态 + 动态混合审核。
 
+📄 文档站点：https://c2j.github.io/CodeRoughcollie/（含离线包 CodeRoughcollie-docs-offline.zip 下载）
+
 ## 核心能力
 
 - **SQL 反模式检测**：消费 ogexplain-analyzer 的 28 条诊断规则，基于 AST 精确匹配
