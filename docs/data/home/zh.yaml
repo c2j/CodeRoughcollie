@@ -1,0 +1,124 @@
+sections:
+  - hero
+  - command-box
+  - cards
+  - metrics
+  - faq
+  - cta
+
+hero:
+  eyebrow: GaussDB · openGauss · SQL · Java
+  title_lines:
+    - 在代码上线前
+    - 审核 GaussDB 代码。
+  desc: >
+    CodeRoughcollie 把静态反模式规则、复杂度评分与可选的实时 EXPLAIN ANALYZE
+    合进同一个 coderc 二进制——另有 6 个面向 AI 助手的 MCP 工具。
+  note: 纯静态模式不需要数据库。Rust workspace,13 个 crate。
+  actions:
+    - label: 快速上手
+      url: zh/docs/
+      icon: fa-solid fa-book-open
+      style: primary
+    - label: CLI 参考
+      url: zh/docs/cli-reference/
+      icon: fa-solid fa-terminal
+      style: ghost
+
+command-box:
+  eyebrow: 一轮操作
+  title: 一条命令审核变更文件
+  code: |
+    cargo build -p cr-cli --release
+    coderc audit --baseline origin/main --no-db
+    coderc audit --files src/sql/query.sql --output-format sarif
+  lang: bash
+  note: 去掉 --no-db 并在 .roughcollie.toml 配置数据库即可启用实时 EXPLAIN 分析。
+
+cards:
+  eyebrow: 审核内容
+  title: 静态加动态,一份报告
+  columns: 3
+  link_label: 阅读指南
+  items:
+    - name: SQL 反模式
+      icon: fa-solid fa-shield-halved
+      meta: 28 条 ogexplain 规则 ID
+      desc: 基于 AST 精确匹配 ogexplain-analyzer 诊断目录,另有 STATIC-* SQL 规则。
+      url: zh/docs/architecture/
+    - name: 复杂度评分
+      icon: fa-solid fa-gauge-high
+      meta: ogsql-complexity
+      desc: 评分口径与生态一致——compare_baseline 可对基线分数做回归告警。
+      url: zh/docs/mcp/
+    - name: 实时 EXPLAIN ANALYZE
+      icon: fa-solid fa-database
+      meta: 可选 · --no-db 降级
+      desc: 连接 GaussDB 获取真实代价与算子;无数据库时自动降级为静态规则。
+      url: zh/docs/getting-started/
+    - name: Java 安全规则
+      icon: fa-brands fa-java
+      meta: astgrep 集成
+      desc: Java + SQL 安全规则经 cr-audit-static 内的 astgrep 引擎执行。
+      url: zh/docs/architecture/
+    - name: 语义影响分析
+      icon: fa-solid fa-diagram-project
+      meta: codeweb · 三期
+      desc: cr-audit-impact 调用 codeweb 做调用链影响分析;--codeweb-analyze 负责建图。
+      url: zh/docs/architecture/
+    - name: MCP 工具
+      icon: fa-solid fa-robot
+      meta: 6 个工具 · 库 crate
+      desc: audit_sql、explain_sql、list_rules、audit_files、compare_baseline、suggest_fix,走 stdio。
+      url: zh/docs/mcp/
+
+metrics:
+  eyebrow: 自己数一遍
+  title: 当前版本的接口规模
+  desc: 每个数字都能对照 CodeRoughcollie v0.2.9 的仓库核实。
+  columns: 4
+  items:
+    - value: "2"
+      label: CLI 子命令
+      desc: audit 与 doctor(别名 db-check)
+      icon: fa-solid fa-terminal
+    - value: "6"
+      label: MCP 工具
+      desc: 位于 cr-mcp-server(库,暂无 coderc mcp)
+      icon: fa-solid fa-robot
+    - value: "13"
+      label: workspace crate
+      desc: cr-* 自有 crate
+      icon: fa-brands fa-rust
+    - value: "4"
+      label: 报告格式
+      desc: markdown、json、sarif、csv
+      icon: fa-solid fa-file-export
+
+faq:
+  eyebrow: 常见问题
+  title: 开始之前
+  items:
+    - question: 审核需要 GaussDB 数据库吗?
+      answer: >
+        不需要。静态规则始终执行;加 --no-db 或不配置数据库即可完全跳过
+        实时 EXPLAIN 分析。
+      open: true
+    - question: MCP 服务在哪里运行?
+      answer: >
+        cr-mcp-server 是暴露 run_stdio() 的库 crate——目前还没有
+        `coderc mcp` 子命令。由消费它的二进制或你自己的宿主接入。
+    - question: 能审核整个项目而不只是文件吗?
+      answer: >
+        可以——在 .roughcollie.toml 配置 [projects.*] 后运行
+        `coderc audit --project <name>`;--full 全量,否则只审 baseline diff。
+    - question: 修复建议是怎么生成的?
+      answer: >
+        suggest_fix(MCP)与报告流水线使用按规则 ID 键控的 metamorphosis 重写规则。
+
+cta:
+  title: 从快速上手指南开始。
+  desc: 构建 coderc、配置 .roughcollie.toml,审核你的第一个 diff。
+  label: 阅读文档
+  url: zh/docs/
+  style: primary
