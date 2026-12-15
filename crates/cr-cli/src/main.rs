@@ -99,6 +99,13 @@ enum Commands {
         /// 密码环境变量名（覆盖配置文件）。
         #[arg(long)]
         db_password_env: Option<String>,
+
+        /// 允许文件读取失败仍以退出码 0 结束。
+        ///
+        /// 默认情况下，存在无法读取的文件会使审核以退出码 3 结束（审核不完整）。
+        /// 本开关仅放宽退出码，报告中仍会标记 degraded 并列出读取失败文件。
+        #[arg(long)]
+        allow_unreadable: bool,
     },
     /// 诊断数据库连通性（TCP / 认证 / 服务端信息）。
     #[command(alias = "db-check")]
@@ -145,6 +152,7 @@ fn main() {
             db_name,
             db_user,
             db_password_env,
+            allow_unreadable,
         } => run_audit(
             config_path,
             project,
@@ -162,6 +170,7 @@ fn main() {
             db_name,
             db_user,
             db_password_env,
+            allow_unreadable,
         ),
         Commands::Doctor { config, db, verbose } => {
             let code = doctor::run_doctor(config.as_deref(), db.as_deref(), verbose);
@@ -188,6 +197,7 @@ fn run_audit(
     db_name: Option<String>,
     db_user: Option<String>,
     db_password_env: Option<String>,
+    allow_unreadable: bool,
 ) {
     let config = load_config(config_path.as_deref());
     if let Err(e) = config.validate() {
@@ -208,6 +218,7 @@ fn run_audit(
             db_name.as_deref(),
             db_user.as_deref(),
             db_password_env.as_deref(),
+            allow_unreadable,
         );
     }
 
@@ -228,6 +239,7 @@ fn run_audit(
             db_name.as_deref(),
             db_user.as_deref(),
             db_password_env.as_deref(),
+            allow_unreadable,
         ),
         None => {
             if baseline.is_some()
@@ -240,7 +252,16 @@ fn run_audit(
             {
                 tracing::warn!("项目级参数（--baseline/--files/--dir/--db-*）在未指定 --project 时将被忽略");
             }
-            run_all_projects(&config, full, format, output_path.as_deref(), no_db, diff_aware, codeweb_analyze);
+            run_all_projects(
+                &config,
+                full,
+                format,
+                output_path.as_deref(),
+                no_db,
+                diff_aware,
+                codeweb_analyze,
+                allow_unreadable,
+            );
         }
     }
 }
@@ -490,6 +511,7 @@ fn run_single_project(
     db_name: Option<&str>,
     db_user: Option<&str>,
     db_password_env: Option<&str>,
+    allow_unreadable: bool,
 ) {
     let project = match config.projects.get(name) {
         Some(p) => p,
@@ -550,7 +572,7 @@ fn run_single_project(
         None
     };
 
-    let (all_findings, degraded, skipped) = rt.block_on(audit_files_async(
+    let outcome = rt.block_on(audit_files_async(
         &audit_files,
         db_config,
         &config.rules,
@@ -562,7 +584,7 @@ fn run_single_project(
         pb.as_ref(),
     ));
 
-    let all_findings = augment_with_impact(all_findings, &audit_files, &config.codeweb, project.codeweb.as_ref());
+    let all_findings = augment_with_impact(outcome.findings, &audit_files, &config.codeweb, project.codeweb.as_ref());
 
     let all_findings =
         if diff_aware { apply_diff_aware_filter(all_findings, effective_baseline, repo_path) } else { all_findings };
@@ -586,9 +608,11 @@ fn run_single_project(
         hs,
         hg,
         effective_baseline.unwrap_or("unknown").to_string(),
-        degraded,
+        outcome.degraded,
     )
-    .with_skipped_files(skipped)
+    .with_explain_degraded(outcome.explain_degraded)
+    .with_skipped_files(outcome.skipped_files)
+    .with_unreadable_files(outcome.unreadable_files)
     .with_ignored_files(ignored_files);
 
     let report = cr_report::render(&ctx, format);
@@ -610,8 +634,10 @@ fn run_single_project(
         "审核完成"
     );
 
-    if ctx.severity_counts.has_critical() {
-        std::process::exit(1);
+    if let Some(code) =
+        audit_exit_code(ctx.severity_counts.has_critical(), ctx.unreadable_files.len(), allow_unreadable)
+    {
+        std::process::exit(code);
     }
 }
 
@@ -701,6 +727,25 @@ fn maybe_codeweb_analyze(config: &cr_config::Config, project: &cr_config::Projec
     }
 }
 
+/// audit 进程退出码决策。
+///
+/// 返回 `Some(code)` 表示应以该码退出，`None` 表示正常结束（退出码 0）。
+///
+/// - 存在读取失败文件且未显式 `--allow-unreadable` → `3`（审核不完整，区别于
+///   既有 `2`=配置/用法错误 与 `1`=存在 Critical 的语义）
+/// - 存在 Critical 发现 → `1`
+/// - 其余 → `None`
+fn audit_exit_code(has_critical: bool, unreadable_count: usize, allow_unreadable: bool) -> Option<i32> {
+    if unreadable_count > 0 && !allow_unreadable {
+        return Some(3);
+    }
+    if has_critical {
+        return Some(1);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_all_projects(
     config: &cr_config::Config,
     full: bool,
@@ -709,6 +754,7 @@ fn run_all_projects(
     no_db: bool,
     diff_aware: bool,
     codeweb_analyze: bool,
+    allow_unreadable: bool,
 ) {
     let mut sections = Vec::new();
 
@@ -752,7 +798,7 @@ fn run_all_projects(
             None
         };
 
-        let (findings, degraded, skipped) = rt.block_on(audit_files_async(
+        let outcome = rt.block_on(audit_files_async(
             &audit_files,
             db_config,
             &config.rules,
@@ -764,7 +810,7 @@ fn run_all_projects(
             pb.as_ref(),
         ));
 
-        let findings = augment_with_impact(findings, &audit_files, &config.codeweb, project.codeweb.as_ref());
+        let findings = augment_with_impact(outcome.findings, &audit_files, &config.codeweb, project.codeweb.as_ref());
 
         let findings = if diff_aware { apply_diff_aware_filter(findings, baseline, repo_path) } else { findings };
 
@@ -785,9 +831,11 @@ fn run_all_projects(
             hs,
             hg,
             baseline.unwrap_or("unknown").to_string(),
-            degraded,
+            outcome.degraded,
         )
-        .with_skipped_files(skipped);
+        .with_explain_degraded(outcome.explain_degraded)
+        .with_skipped_files(outcome.skipped_files)
+        .with_unreadable_files(outcome.unreadable_files);
 
         sections.push(cr_report::ProjectSection { name: name.clone(), ctx });
     }
@@ -804,8 +852,9 @@ fn run_all_projects(
     }
 
     let total_critical: usize = multi_ctx.sections.iter().map(|s| s.ctx.severity_counts.critical).sum();
-    if total_critical > 0 {
-        std::process::exit(1);
+    let total_unreadable: usize = multi_ctx.sections.iter().map(|s| s.ctx.unreadable_files.len()).sum();
+    if let Some(code) = audit_exit_code(total_critical > 0, total_unreadable, allow_unreadable) {
+        std::process::exit(code);
     }
 }
 
@@ -857,6 +906,21 @@ fn resolve_repo_relative_path(path: PathBuf, repo_path: &Path) -> PathBuf {
     }
 }
 
+/// `audit_files_async` 的审核结果。
+#[derive(Debug, Default)]
+pub(crate) struct AuditOutcome {
+    /// 全部审核发现。
+    pub findings: Vec<cr_core::Finding>,
+    /// 是否发生降级（DB/EXPLAIN 不可用或文件读取失败）。
+    pub degraded: bool,
+    /// 降级是否由 EXPLAIN/数据库连接失败引起（区别于文件读取失败）。
+    pub explain_degraded: bool,
+    /// 因类型不支持被跳过的文件。
+    pub skipped_files: Vec<String>,
+    /// 因读取失败被跳过的文件。非空时审核结果不完整，默认应以非零码退出。
+    pub unreadable_files: Vec<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn audit_files_async(
     files: &[PathBuf],
@@ -868,10 +932,8 @@ pub(crate) async fn audit_files_async(
     db_user: Option<&str>,
     db_password_env: Option<&str>,
     progress: Option<&ProgressBar>,
-) -> (Vec<cr_core::Finding>, bool, Vec<String>) {
-    let mut all_findings = Vec::new();
-    let mut degraded = false;
-    let mut skipped: Vec<String> = Vec::new();
+) -> AuditOutcome {
+    let mut outcome = AuditOutcome::default();
 
     let db_conn = if let Some(db) = db_config {
         if db.enabled && !no_db {
@@ -892,7 +954,8 @@ pub(crate) async fn audit_files_async(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "GaussDB 连接失败，降级为静态分析");
-                    degraded = true;
+                    outcome.degraded = true;
+                    outcome.explain_degraded = true;
                     None
                 }
             }
@@ -944,7 +1007,10 @@ pub(crate) async fn audit_files_async(
         let content = match read_file_with_encoding(file_path) {
             Ok(c) => c,
             Err(e) => {
+                let file_path_str = file_path.to_string_lossy().to_string();
                 tracing::warn!(path = %file_path.display(), error = %e, "读取文件失败，跳过");
+                outcome.unreadable_files.push(file_path_str);
+                outcome.degraded = true;
                 if let Some(pb) = progress {
                     pb.inc(1);
                 }
@@ -973,7 +1039,7 @@ pub(crate) async fn audit_files_async(
             }
             cr_audit_static::FileKind::Unsupported => {
                 tracing::warn!(path = %file_path.display(), "不支持审核此文件类型，已跳过");
-                skipped.push(file_path_str.clone());
+                outcome.skipped_files.push(file_path_str.clone());
                 if let Some(pb) = progress {
                     pb.inc(1);
                 }
@@ -981,7 +1047,7 @@ pub(crate) async fn audit_files_async(
             }
             _ => {
                 tracing::warn!(path = %file_path.display(), "未知文件类型，已跳过");
-                skipped.push(file_path_str.clone());
+                outcome.skipped_files.push(file_path_str.clone());
                 if let Some(pb) = progress {
                     pb.inc(1);
                 }
@@ -990,11 +1056,11 @@ pub(crate) async fn audit_files_async(
         };
 
         let file_finding_count = findings.len();
-        all_findings.append(&mut findings);
+        outcome.findings.append(&mut findings);
 
         if let Some(pb) = progress {
             pb.inc(1);
-            pb.set_message(format!("{} findings", all_findings.len()));
+            pb.set_message(format!("{} findings", outcome.findings.len()));
         } else {
             tracing::info!(
                 path = %file_path.display(),
@@ -1005,10 +1071,10 @@ pub(crate) async fn audit_files_async(
     }
 
     if let Some(pb) = progress {
-        pb.finish_with_message(format!("{} files audited, {} findings", files.len(), all_findings.len()));
+        pb.finish_with_message(format!("{} files audited, {} findings", files.len(), outcome.findings.len()));
     }
 
-    (all_findings, degraded, skipped)
+    outcome
 }
 
 async fn audit_sql_file(
@@ -1350,5 +1416,95 @@ mod tests {
         let (auditable, ignored) = partition_by_exclude(files, &["**/test/**".to_string()], Path::new("."));
         assert!(auditable.is_empty());
         assert_eq!(ignored.len(), 2);
+    }
+
+    // ── audit_files_async read-failure accounting tests ───────────
+
+    fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("coderc-{tag}-{}-{nanos}.{ext}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn should_count_unreadable_file_as_skipped_and_degraded() {
+        // 不存在的路径 → std::fs::read 必然失败。
+        let missing = unique_temp_path("missing", "sql");
+        assert!(!missing.exists());
+
+        let files = vec![missing.clone()];
+        let rules = cr_config::RulesConfig::default();
+        let outcome = audit_files_async(&files, None, &rules, true, None, None, None, None, None).await;
+
+        assert!(outcome.findings.is_empty());
+        assert!(outcome.degraded, "读取失败必须把审核标记为 degraded");
+        assert!(!outcome.explain_degraded, "读取失败不应标记为 EXPLAIN 降级");
+        assert_eq!(outcome.unreadable_files, vec![missing.to_string_lossy().to_string()]);
+        assert!(outcome.skipped_files.is_empty(), "读取失败不属于类型不支持跳过");
+    }
+
+    #[tokio::test]
+    async fn should_not_degrade_when_all_files_readable() {
+        let dir = unique_temp_path("ok", "dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ok.sql");
+        std::fs::write(&file, "SELECT 1;").unwrap();
+
+        let files = vec![file];
+        let rules = cr_config::RulesConfig::default();
+        let outcome = audit_files_async(&files, None, &rules, true, None, None, None, None, None).await;
+
+        assert!(!outcome.degraded, "全部文件可读时不应 degraded");
+        assert!(outcome.unreadable_files.is_empty(), "可读文件不应进入 unreadable: {:?}", outcome.unreadable_files);
+        assert!(outcome.skipped_files.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_list_unsupported_type_as_skipped_not_unreadable() {
+        let dir = unique_temp_path("unsup", "dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "# readme\n").unwrap();
+
+        let files = vec![file.clone()];
+        let rules = cr_config::RulesConfig::default();
+        let outcome = audit_files_async(&files, None, &rules, true, None, None, None, None, None).await;
+
+        assert!(!outcome.degraded, "类型不支持跳过不应 degraded");
+        assert!(outcome.unreadable_files.is_empty());
+        assert_eq!(outcome.skipped_files, vec![file.to_string_lossy().to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── audit_exit_code tests ─────────────────────────────────────
+
+    #[test]
+    fn exit_code_is_3_when_unreadable_and_not_allowed() {
+        assert_eq!(audit_exit_code(false, 1, false), Some(3));
+    }
+
+    #[test]
+    fn exit_code_is_1_on_critical_without_unreadable() {
+        assert_eq!(audit_exit_code(true, 0, false), Some(1));
+    }
+
+    #[test]
+    fn exit_code_is_3_when_both_critical_and_unreadable() {
+        // 读取失败优先返回 3：审核不完整比"发现 Critical"更根本
+        assert_eq!(audit_exit_code(true, 2, false), Some(3));
+    }
+
+    #[test]
+    fn exit_code_is_none_when_unreadable_allowed() {
+        assert_eq!(audit_exit_code(false, 3, true), None);
+    }
+
+    #[test]
+    fn exit_code_is_none_when_clean() {
+        assert_eq!(audit_exit_code(false, 0, false), None);
+        assert_eq!(audit_exit_code(false, 0, true), None);
     }
 }
