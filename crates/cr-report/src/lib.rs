@@ -57,13 +57,24 @@ pub struct RenderContext {
     pub health_grade: HealthGrade,
     /// 分支名。
     pub branch: String,
-    /// 是否发生降级。
+    /// 是否发生降级（数据库/EXPLAIN 不可用或文件读取失败）。
     pub degraded: bool,
+    /// 降级是否由 EXPLAIN/数据库连接失败引起。
+    ///
+    /// 与 [`degraded`](Self::degraded) 区分：读取失败文件同样会置 `degraded`，
+    /// 但不应展示“EXPLAIN 降级”文案。默认 `false`。
+    pub explain_degraded: bool,
     /// 跳过的文件（不支持的类型）。
     ///
     /// 这些文件因类型不受支持而未经过审核（例如 `pom.xml`）。
     /// 此字段不影响 `health_score`，仅用于审计追溯。
+    /// 注意：读取失败的文件不在此列，见 [`unreadable_files`](Self::unreadable_files)。
     pub skipped_files: Vec<String>,
+    /// 读取失败而跳过的文件。
+    ///
+    /// 这些文件因 IO/权限等原因无法读取，未经过审核，审核结果不完整。
+    /// 非空时报告必须以降级/阻断口径展示，进程默认以非零码退出。
+    pub unreadable_files: Vec<String>,
     /// 被配置排除而忽略的文件（exclude 模式匹配）。
     ///
     /// 这些文件出现在 `--files` 或 `--manifest` 中，但匹配了 `project.exclude`
@@ -90,7 +101,9 @@ impl RenderContext {
             health_grade,
             branch,
             degraded,
+            explain_degraded: false,
             skipped_files: Vec::new(),
+            unreadable_files: Vec::new(),
             ignored_files: Vec::new(),
         }
     }
@@ -102,6 +115,24 @@ impl RenderContext {
     #[must_use]
     pub fn with_skipped_files(mut self, files: Vec<String>) -> Self {
         self.skipped_files = files;
+        self
+    }
+
+    /// 标记降级是否由 EXPLAIN/数据库连接失败引起（构建器模式）。
+    ///
+    /// 仅用于区分降级文案；不影响 `health_score`。
+    #[must_use]
+    pub fn with_explain_degraded(mut self, explain_degraded: bool) -> Self {
+        self.explain_degraded = explain_degraded;
+        self
+    }
+
+    /// 设置读取失败的文件列表（构建器模式）。
+    ///
+    /// 非空时报告将以降级/阻断口径展示，且不再输出“审核通过”结论。
+    #[must_use]
+    pub fn with_unreadable_files(mut self, files: Vec<String>) -> Self {
+        self.unreadable_files = files;
         self
     }
 
@@ -146,12 +177,14 @@ pub fn render_markdown(ctx: &RenderContext) -> String {
     render_ignored_files(&mut out, ctx);
 
     // ── 降级警告 ──
-    if ctx.degraded {
-        out.push_str("> ⚠️ **EXPLAIN 降级**：数据库连接不可用，已自动回退为静态分析。\n\n");
-    }
+    render_degraded_warnings(&mut out, ctx);
 
     if ctx.findings.is_empty() {
-        out.push_str("✅ **审核通过，未发现问题。**\n\n");
+        if ctx.degraded || !ctx.unreadable_files.is_empty() {
+            out.push_str("⚠️ **审核已降级，结果不完整。**\n\n");
+        } else {
+            out.push_str("✅ **审核通过，未发现问题。**\n\n");
+        }
         return out;
     }
 
@@ -183,12 +216,19 @@ fn render_summary(out: &mut String, ctx: &RenderContext) {
 
     let gate = if c > 0 {
         "🚫 **阻断** — 存在 Critical 问题，建议修复后再合并"
+    } else if !ctx.unreadable_files.is_empty() {
+        "🚫 **阻断** — 存在文件读取失败，审核结果不完整"
+    } else if ctx.degraded {
+        "⚠️ **降级** — 审核未完整执行，结果仅供参考"
     } else if total > 0 {
         "⚠️ **通过（有警告）** — 无 Critical 问题，建议评估 Warning 后合并"
     } else {
         "✅ **通过** — 未发现问题"
     };
     out.push_str(&format!("| 门禁结论 | {gate} |\n"));
+    if !ctx.unreadable_files.is_empty() {
+        out.push_str(&format!("| 读取失败 | **{}** |\n", ctx.unreadable_files.len()));
+    }
     if !ctx.skipped_files.is_empty() {
         out.push_str(&format!("| 跳过（不支持类型） | **{}** |\n", ctx.skipped_files.len()));
     }
@@ -198,20 +238,44 @@ fn render_summary(out: &mut String, ctx: &RenderContext) {
     out.push('\n');
 }
 
+/// 输出读取失败与 EXPLAIN/DB 降级警告。
+///
+/// `explain_degraded` 由调用方精确标记 DB 降级；未标记时退回到
+/// `degraded && 无读取失败` 的保守判断，保证手工构造的上下文仍展示 EXPLAIN 文案。
+fn render_degraded_warnings(out: &mut String, ctx: &RenderContext) {
+    if !ctx.unreadable_files.is_empty() {
+        out.push_str(&format!(
+            "> ⚠️ **文件读取失败**：{} 个文件无法读取，已跳过，审核结果不完整。\n\n",
+            ctx.unreadable_files.len()
+        ));
+    }
+    if ctx.explain_degraded || (ctx.degraded && ctx.unreadable_files.is_empty()) {
+        out.push_str("> ⚠️ **EXPLAIN 降级**：数据库连接不可用，已自动回退为静态分析。\n\n");
+    }
+}
+
 fn render_skipped_files(out: &mut String, ctx: &RenderContext) {
+    if !ctx.unreadable_files.is_empty() {
+        out.push_str("### ⚠️ 读取失败的文件（unreadable）\n\n");
+        render_file_list_capped(out, &ctx.unreadable_files);
+    }
+
     if ctx.skipped_files.is_empty() {
         return;
     }
 
     out.push_str("### ⏭️ 跳过的文件（不支持类型）\n\n");
+    render_file_list_capped(out, &ctx.skipped_files);
+}
 
-    if ctx.skipped_files.len() > 10 {
-        for f in ctx.skipped_files.iter().take(10) {
+fn render_file_list_capped(out: &mut String, files: &[String]) {
+    if files.len() > 10 {
+        for f in files.iter().take(10) {
             out.push_str(&format!("- {f}\n"));
         }
-        out.push_str(&format!("（共 {} 个，已省略其余）\n", ctx.skipped_files.len()));
+        out.push_str(&format!("（共 {} 个，已省略其余）\n", files.len()));
     } else {
-        for f in &ctx.skipped_files {
+        for f in files {
             out.push_str(&format!("- {f}\n"));
         }
     }
@@ -332,7 +396,11 @@ fn render_rule_stats(out: &mut String, findings: &[Finding]) {
 pub fn render_json(ctx: &RenderContext) -> String {
     let output = serde_json::json!({
         "findings": ctx.findings,
+        "degraded": ctx.degraded,
+        "explain_degraded": ctx.explain_degraded,
         "skipped_files": ctx.skipped_files,
+        "unreadable_files": ctx.unreadable_files,
+        "unreadable_count": ctx.unreadable_files.len(),
         "ignored_files": ctx.ignored_files,
     });
     serde_json::to_string_pretty(&output).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
@@ -477,12 +545,12 @@ fn render_multi_markdown(ctx: &MultiProjectContext) -> String {
         render_summary(&mut out, &section.ctx);
         render_skipped_files(&mut out, &section.ctx);
         render_ignored_files(&mut out, &section.ctx);
-        if section.ctx.degraded {
-            out.push_str("> ⚠️ **EXPLAIN 降级**：数据库连接不可用，已自动回退为静态分析。\n\n");
-        }
+        render_degraded_warnings(&mut out, &section.ctx);
         if !section.ctx.findings.is_empty() {
             render_file_details(&mut out, &section.ctx.findings);
             render_rule_stats(&mut out, &section.ctx.findings);
+        } else if section.ctx.degraded || !section.ctx.unreadable_files.is_empty() {
+            out.push_str("⚠️ **审核已降级，结果不完整。**\n\n");
         } else {
             out.push_str("✅ **审核通过，未发现问题。**\n\n");
         }
@@ -499,7 +567,11 @@ fn render_multi_json(ctx: &MultiProjectContext) -> String {
             serde_json::json!({
                 "name": s.name,
                 "findings": s.ctx.findings,
+                "degraded": s.ctx.degraded,
+                "explain_degraded": s.ctx.explain_degraded,
                 "skipped_files": s.ctx.skipped_files,
+                "unreadable_files": s.ctx.unreadable_files,
+                "unreadable_count": s.ctx.unreadable_files.len(),
                 "ignored_files": s.ctx.ignored_files,
             })
         })
@@ -773,6 +845,71 @@ mod tests {
         assert!(output.contains("file1.xml"));
         assert!(output.contains("file10.xml"));
         assert!(!output.contains("file11.xml"));
+    }
+
+    #[test]
+    fn test_render_markdown_with_unreadable_files() {
+        let ctx =
+            RenderContext::new(vec![], SeverityCounts::default(), 100.0, HealthGrade::Excellent, "main".into(), true)
+                .with_unreadable_files(vec!["missing.sql".into()]);
+        let output = render_markdown(&ctx);
+        // 读取失败单独成节，与“不支持类型”区分
+        assert!(output.contains("读取失败的文件（unreadable）"));
+        assert!(output.contains("missing.sql"));
+        assert!(output.contains("文件读取失败"));
+        assert!(output.contains("| 读取失败 | **1** |"));
+        // 降级时不得输出通过结论
+        assert!(!output.contains("✅ **审核通过"));
+        assert!(output.contains("审核已降级"));
+        // degraded 仅由读取失败引起时，不得误报 EXPLAIN 降级
+        assert!(!output.contains("EXPLAIN 降级"));
+    }
+
+    #[test]
+    fn test_render_markdown_unreadable_and_explain_degraded() {
+        let ctx =
+            RenderContext::new(vec![], SeverityCounts::default(), 100.0, HealthGrade::Excellent, "main".into(), true)
+                .with_explain_degraded(true)
+                .with_unreadable_files(vec!["missing.sql".into()]);
+        let output = render_markdown(&ctx);
+        assert!(output.contains("文件读取失败"));
+        assert!(output.contains("EXPLAIN 降级"));
+    }
+
+    #[test]
+    fn test_render_markdown_degraded_only_no_pass() {
+        // 仅 DB/EXPLAIN 降级、无 findings：门禁不得输出“通过”，结论降级
+        let ctx =
+            RenderContext::new(vec![], SeverityCounts::default(), 100.0, HealthGrade::Excellent, "main".into(), true);
+        let output = render_markdown(&ctx);
+        assert!(!output.contains("✅ **审核通过"));
+        assert!(output.contains("审核已降级"));
+        assert!(output.contains("EXPLAIN 降级"));
+    }
+
+    #[test]
+    fn test_render_json_unreadable_fields() {
+        let ctx =
+            RenderContext::new(vec![], SeverityCounts::default(), 100.0, HealthGrade::Excellent, "main".into(), true)
+                .with_unreadable_files(vec!["a.sql".into(), "b.sql".into()]);
+        let output = render_json(&ctx);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["degraded"], true);
+        assert_eq!(parsed["unreadable_count"], 2);
+        assert_eq!(parsed["unreadable_files"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["unreadable_files"][0], "a.sql");
+        assert!(parsed["skipped_files"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_render_json_defaults() {
+        let ctx =
+            RenderContext::new(vec![], SeverityCounts::default(), 100.0, HealthGrade::Excellent, "main".into(), false);
+        let output = render_json(&ctx);
+        let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(parsed["degraded"], false);
+        assert_eq!(parsed["unreadable_count"], 0);
+        assert!(parsed["unreadable_files"].as_array().unwrap().is_empty());
     }
 
     #[test]

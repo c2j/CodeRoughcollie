@@ -13,6 +13,7 @@ pub fn run_manifest(
     db_name: Option<&str>,
     db_user: Option<&str>,
     db_password_env: Option<&str>,
+    allow_unreadable: bool,
 ) {
     let entries = cr_config::parse_manifest(manifest_path).unwrap_or_else(|e| {
         tracing::error!(error = %e, "清单解析失败");
@@ -75,7 +76,7 @@ pub fn run_manifest(
             }
         }
         let db_config = project.database.as_ref().and_then(|n| config.databases.get(n));
-        let (findings, degraded, skipped) = rt.block_on(crate::audit_files_async(
+        let outcome = rt.block_on(crate::audit_files_async(
             &audit_files,
             db_config,
             &config.rules,
@@ -86,7 +87,7 @@ pub fn run_manifest(
             db_password_env,
             None, // manifest 模式暂不使用进度条
         ));
-        let findings = cr_core::dedup::dedup_findings(findings, &cr_core::dedup::builtin_groups());
+        let findings = cr_core::dedup::dedup_findings(outcome.findings, &cr_core::dedup::builtin_groups());
         let severity_counts = cr_core::scoring::count_by_severity(&findings);
         let hs = cr_core::scoring::health_score(&findings);
         let ctx = cr_report::RenderContext::new(
@@ -95,9 +96,11 @@ pub fn run_manifest(
             hs,
             cr_core::scoring::HealthGrade::from_score(hs),
             entry.branch.clone(),
-            degraded,
+            outcome.degraded,
         )
-        .with_skipped_files(skipped)
+        .with_explain_degraded(outcome.explain_degraded)
+        .with_skipped_files(outcome.skipped_files)
+        .with_unreadable_files(outcome.unreadable_files)
         .with_ignored_files(ignored_files);
         sections.push(cr_report::ProjectSection { name: format!("{}@{}", entry.project, entry.branch), ctx });
     }
@@ -112,7 +115,9 @@ pub fn run_manifest(
     } else {
         println!("{report}");
     }
-    if multi_ctx.sections.iter().map(|s| s.ctx.severity_counts.critical).sum::<usize>() > 0 {
-        std::process::exit(1);
+    let total_critical: usize = multi_ctx.sections.iter().map(|s| s.ctx.severity_counts.critical).sum();
+    let total_unreadable: usize = multi_ctx.sections.iter().map(|s| s.ctx.unreadable_files.len()).sum();
+    if let Some(code) = crate::audit_exit_code(total_critical > 0, total_unreadable, allow_unreadable) {
+        std::process::exit(code);
     }
 }
