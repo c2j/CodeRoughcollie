@@ -944,7 +944,10 @@ pub(crate) async fn audit_files_async(
         let content = match read_file_with_encoding(file_path) {
             Ok(c) => c,
             Err(e) => {
+                let file_path_str = file_path.to_string_lossy().to_string();
                 tracing::warn!(path = %file_path.display(), error = %e, "读取文件失败，跳过");
+                skipped.push(file_path_str);
+                degraded = true;
                 if let Some(pb) = progress {
                     pb.inc(1);
                 }
@@ -1350,5 +1353,47 @@ mod tests {
         let (auditable, ignored) = partition_by_exclude(files, &["**/test/**".to_string()], Path::new("."));
         assert!(auditable.is_empty());
         assert_eq!(ignored.len(), 2);
+    }
+
+    // ── audit_files_async read-failure accounting tests ───────────
+
+    fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        std::env::temp_dir().join(format!("coderc-{tag}-{}-{nanos}.{ext}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn should_count_unreadable_file_as_skipped_and_degraded() {
+        // 不存在的路径 → std::fs::read 必然失败。
+        let missing = unique_temp_path("missing", "sql");
+        assert!(!missing.exists());
+
+        let files = vec![missing.clone()];
+        let rules = cr_config::RulesConfig::default();
+        let (findings, degraded, skipped) =
+            audit_files_async(&files, None, &rules, true, None, None, None, None, None).await;
+
+        assert!(findings.is_empty());
+        assert!(degraded, "读取失败必须把审核标记为 degraded");
+        assert_eq!(skipped, vec![missing.to_string_lossy().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn should_not_degrade_when_all_files_readable() {
+        let dir = unique_temp_path("ok", "dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ok.sql");
+        std::fs::write(&file, "SELECT 1;").unwrap();
+
+        let files = vec![file];
+        let rules = cr_config::RulesConfig::default();
+        let (_findings, degraded, skipped) =
+            audit_files_async(&files, None, &rules, true, None, None, None, None, None).await;
+
+        assert!(!degraded, "全部文件可读时不应 degraded");
+        assert!(skipped.is_empty(), "可读文件不应进入 skipped: {skipped:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
