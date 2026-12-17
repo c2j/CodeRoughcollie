@@ -30,10 +30,13 @@ jobs:
           submodules: true
           ssh-key: ${{ secrets.CR_RULES_DEPLOY_KEY }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: mlugg/setup-zig@v1
+      - uses: mlugg/setup-zig@v2
         with:
-          version: "0.14.0" # fixes zig cc cache race in 0.13.0
-      - run: cargo install cargo-zigbuild --version 0.19.2
+          version: "0.15.2"
+      - name: Install cargo-zigbuild
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.23.4/cargo-zigbuild-installer.sh | sh
       - name: Pre-warm zig cc cache
         env:
           ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
@@ -74,10 +77,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
-      - uses: mlugg/setup-zig@v1
+      - uses: mlugg/setup-zig@v2
         with:
-          version: "0.14.0" # fixes zig cc cache race in 0.13.0
-      - run: cargo install cargo-zigbuild --version 0.19.2
+          version: "0.15.2"
+      - name: Install cargo-zigbuild
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.23.4/cargo-zigbuild-installer.sh | sh
       - name: Pre-warm zig cc cache
         env:
           ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-cache
